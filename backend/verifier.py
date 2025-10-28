@@ -9,9 +9,8 @@ from typing import List
 
 # --- Imports are CORRECT for Web Scraping ---
 from proxy_manager import get_random_http_proxy 
+# NOTE: Ensure nlp_processor.py and db_utils.py are present
 from nlp_processor import extract_key_medical_terms, analyze_text_style 
-
-# --- NEW: Import DB utility for persistence ---
 from db_utils import save_verified_claim 
 
 # --- Initialize Global Components ---
@@ -19,7 +18,8 @@ try:
     # Initialize the LLM client once (required for the global scope)
     client = genai.Client()
 except Exception as e:
-    print(f"FATAL ERROR: Failed to initialize AI/LLM components: {e}")
+    # This will catch missing API key issues early
+    print(f"FATAL ERROR: Failed to initialize AI/LLM components: {e}. Check API Key.")
 
 
 # --- Helper Function: Source Trust (Stage 4 - Rule-Based) ---
@@ -78,54 +78,101 @@ def fetch_url_content(url):
     return "Web Scrape failed: Unknown error after retries."
 
 
-# --- Stage 2 & 3: HYBRID RAG & LLM JUDGMENT CORE (Updated Signature) ---
+# --- Stage 2 & 3: HYBRID RAG & LLM JUDGMENT CORE (FINAL ROBUST VERSION) ---
 def get_grounded_verdict(claim: str, search_terms: List[str], client: genai.Client) -> dict:
-    """Executes the LLM judgment, using NER terms to focus the RAG query."""
+    """
+    Executes the LLM judgment using the JSON-in-Markdown workaround for reliable output
+    and includes an attribute-safe check for grounding_metadata.
+    """
     
     if search_terms:
         search_query = f"Verify claim: {claim}. Focus search terms: {' AND '.join(search_terms)}"
     else:
         search_query = f"Verify claim: {claim}."
 
-    response_schema = types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "verdict": types.Schema(type=types.Type.STRING, description="The classification: 'Contradicted', 'Supported', or 'Unsupported/Neutral'."),
-            "trusted_source": types.Schema(type=types.Type.STRING, description="The name of the most credible source found (e.g., 'NIH', 'WHO')."),
-            "reasoning": types.Schema(type=types.Type.STRING, description="A concise, one-sentence summary of the evidence found."),
-            "score_base": types.Schema(type=types.Type.INTEGER, description="A base score from 10 (False) to 90 (True) before Source Trust is applied.")
-        },
-        required=["verdict", "trusted_source", "reasoning", "score_base"]
+    # --- Define the Google Search Tool ---
+    grounding_tool = types.Tool(google_search=types.GoogleSearch())
+    
+    # --- PROMPT INSTRUCTION: Instruct model to output JSON in a code block ---
+    system_instruction = (
+        "You are an expert medical misinformation classifier. Analyze the user's claim using Google Search to look up the provided query. "
+        "You MUST output ONLY a JSON object conforming to the schema inside a markdown code block (e.g., ```json{...}```). "
+        "DO NOT include any other text, reasoning, or explanation outside of the code block. "
+        "Classify the claim based ONLY on the search results."
     )
     
-    system_instruction = (
-        "You are an expert medical misinformation classifier. Your task is to analyze the user's claim against "
-        "the current scientific consensus using Google Search to look up the provided query. You MUST use a precise query. "
-        "DO NOT use your internal knowledge. You MUST respond with a JSON object that adheres strictly to the provided schema. "
-        "Classify the claim based ONLY on the search results."
+    # --- Define the output format in the prompt ---
+    json_schema_prompt = """
+    {
+        "verdict": "[The classification: 'Contradicted', 'Supported', or 'Unsupported/Neutral']",
+        "trusted_source": "[The name of the most credible source found (e.g., 'NIH', 'WHO')]",
+        "reasoning": "[A concise, one-sentence summary of the evidence found]",
+        "score_base": "[A base score from 10 (False) to 90 (True) before Source Trust is applied]"
+    }
+    """
+    
+    full_query = (
+        f"{search_query}\n\n"
+        "Your final response MUST be a single JSON object inside a ```json ``` block, "
+        f"adhering to this schema:\n{json_schema_prompt}"
     )
     
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
-        response_mime_type="application/json",
-        response_schema=response_schema
+        tools=[grounding_tool] # Only use the tool
     )
     
     try:
         response = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=[search_query], 
+            model='gemini-2.5-flash', # Using fast, widely available model for stability
+            contents=[full_query], 
             config=config
         )
-        verdict_data = json.loads(response.text)
+        
+        # --- Extract JSON from markdown block ---
+        verdict_data = {}
+        text = response.text
+        
+        # Regex to find the JSON block: ```json\n{...}\n```
+        match = re.search(r'```json\n(.*?)\n```', text, re.DOTALL)
+        
+        if match:
+            json_str = match.group(1).strip()
+            try:
+                verdict_data = json.loads(json_str)
+            except json.JSONDecodeError:
+                verdict_data = {"verdict": "ERROR", "trusted_source": "Parsing Failure", "reasoning": f"Could not parse JSON from model output. Raw output start: {text[:50]}", "score_base": 0}
+        else:
+             verdict_data = {"verdict": "ERROR", "trusted_source": "Formatting Failure", "reasoning": f"Model failed to output JSON block. Raw output start: {text[:50]}", "score_base": 0}
+
+        # --- Extract reference links from metadata (ATTRIBUTES-SAFE CHECK) ---
+        reference_links = []
+        
+        # FIX: Use hasattr to safely check for the grounding_metadata attribute
+        if hasattr(response, 'grounding_metadata') and response.grounding_metadata:
+            for chunk in response.grounding_metadata.grounding_chunks:
+                if chunk.web:
+                    reference_links.append({
+                        "title": chunk.web.title,
+                        "url": chunk.web.uri
+                    })
+        
+        verdict_data["reference_links"] = reference_links
+        
+        # Ensure minimum required fields for the frontend are present 
+        if 'verdict' not in verdict_data:
+             verdict_data = {"verdict": "ERROR", "trusted_source": "Schema Missing", "reasoning": f"Partial JSON or missing fields.", "score_base": 0, "reference_links": reference_links}
+
         return verdict_data
         
     except Exception as e:
+        # This catches actual network errors or fatal Python errors
         return {
             "verdict": "ERROR", 
             "trusted_source": "API Failure", 
             "reasoning": f"Gemini API call failed: {e}", 
-            "score_base": 0
+            "score_base": 0,
+            "reference_links": []
         }
 
 
@@ -166,7 +213,11 @@ def process_claim(raw_input):
         clean_text = raw_input
         
         if gemini_client:
-            linguistic_penalty = analyze_text_style(raw_input, gemini_client) 
+            try:
+                linguistic_penalty = analyze_text_style(raw_input, gemini_client) 
+            except Exception:
+                print("WARNING: Linguistic analysis failed.")
+                linguistic_penalty = 0.0
         else:
             linguistic_penalty = 0.0
             
@@ -185,8 +236,9 @@ def process_claim(raw_input):
             "verdict": "ERROR", 
             "trusted_source": "API Unavailable", 
             "reasoning": "AI client failed to initialize due to missing API Key.", 
-            "score_base": 0
-        }
+            "score_base": 0,
+            "reference_links": []
+         }
     
     # 4. & 5. FEATURE ENGINEERING & SCORING 
     score_base = llm_verdict.get('score_base', 0)
@@ -205,6 +257,9 @@ def process_claim(raw_input):
         "llm_judgment": llm_verdict.get('verdict', 'N/A'),
         "trusted_reference": llm_verdict.get('trusted_source', 'N/A'),
         "reasoning": llm_verdict.get('reasoning', 'No specific reasoning provided.'),
+        
+        "reference_links": llm_verdict.get('reference_links', []), 
+        
         "source_origin": source_origin,
         "claims_processed": 1,
         "extracted_terms": search_terms,
@@ -216,7 +271,6 @@ def process_claim(raw_input):
         from db_utils import save_verified_claim 
         
         # CRITICAL FIX: Only save if the AI verdict was NOT an error
-        # This prevents the corrupted error dictionary from crashing the DB driver
         if final_result.get('llm_judgment') != 'ERROR':
             save_verified_claim(final_result) 
         else:
